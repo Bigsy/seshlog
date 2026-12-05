@@ -77,21 +77,25 @@ class OpenCodeSessionProvider(
                 for (row in rows) {
                     val cwd = row.directory.takeIf { it.isNotBlank() }?.let { runCatching { Path.of(it) }.getOrNull() } ?: continue
                     val updated = Instant.ofEpochMilli(row.timeUpdated)
-                    // Prompt stats and activity only change together with time_updated: reuse the last scan's.
-                    val prev = previous[row.id]?.takeIf { it.kind == kind && it.lastActivityAt == updated }
+                    val storageVersion = if (row.v2Activity != null) 2 else null
+                    // A migration can replace the conversation without changing time_updated.
+                    val prev = previous[row.id]?.takeIf {
+                        it.kind == kind && it.lastActivityAt == updated && it.storageFormatVersion == storageVersion
+                    }
                     val stats = if (prev != null) {
                         OpenCodeDatabase.PromptStats(prev.promptCount, prev.promptTitle)
                     } else {
                         // One session with unreadable message JSON loses its prompt stats rather
                         // than emptying the whole list.
                         try {
-                            db.promptStats(conn, row.id)
+                            db.promptStats(conn, row.id, v2 = storageVersion != null)
                         } catch (e: Exception) {
                             LOG.debug("Cannot read prompts of opencode session ${row.id}", e)
                             OpenCodeDatabase.PromptStats(0, null)
                         }
                     }
-                    val state = if (prev != null) {
+                    // V2 execution transitions can update activity without changing time_updated.
+                    val state = row.v2Activity ?: if (prev != null) {
                         OpenCodeDatabase.ActivityState(prev.activity, prev.activitySince)
                     } else {
                         try {
@@ -118,6 +122,7 @@ class OpenCodeSessionProvider(
                         hasExplicitTitle = explicitTitle != null,
                         activity = state.activity,
                         activitySince = state.since,
+                        storageFormatVersion = storageVersion,
                     )
                 }
                 result
@@ -154,8 +159,8 @@ class OpenCodeSessionProvider(
         return db.read { conn -> db.lastMessages(conn, session.id, count) }
     }
 
-    /** `time_updated` moves with every message, so it is the change token. */
-    override fun contentStamp(session: Session): Any = session.lastActivityAt
+    override fun contentStamp(session: Session): Any =
+        session.storageFormatVersion?.let { "opencode-v$it:${session.lastActivityAt}" } ?: session.lastActivityAt
 
     companion object {
         const val DATABASE_FILE = "opencode.db"

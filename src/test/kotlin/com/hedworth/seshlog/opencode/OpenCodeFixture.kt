@@ -8,8 +8,8 @@ import java.util.Properties
 
 /** Builds `opencode.db` in [dir] from `fixtures/opencode_fixture.sql`, so the fixture stays readable and reviewable. */
 object OpenCodeFixture {
-    fun create(dir: Path): Path {
-        val script = Paths.get(OpenCodeFixture::class.java.getResource("/fixtures/opencode_fixture.sql")!!.toURI())
+    fun create(dir: Path, fixture: String = "opencode_fixture.sql"): Path {
+        val script = Paths.get(OpenCodeFixture::class.java.getResource("/fixtures/$fixture")!!.toURI())
         val statements = Files.readString(script)
             .lineSequence()
             .filterNot { it.trimStart().startsWith("--") }

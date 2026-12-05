@@ -21,13 +21,8 @@ import org.sqlite.SQLiteConfig
  * URL and every SQL statement so the provider stays readable and the queries are testable against
  * a fixture database.
  *
- * Schema (opencode 1.18): `session(id, parent_id, directory, title, time_created, time_updated,
- * time_archived, …)`, `message(id, session_id, time_created, data)` with `data.role`, and
- * `part(id, message_id, session_id, data)` with `data.type` — only `text` parts carry conversation
- * text, in `data.text`. A text part flagged `synthetic` was injected by opencode itself (a file it
- * read back into the prompt, a tool-call echo) rather than typed by the user, so it is skipped —
- * the same treatment tool results get in the Claude Code and Codex transcripts. Times are epoch
- * millis.
+ * OpenCode 1 uses session/message/part. OpenCode 2 uses session_v2/session_message and keeps
+ * assistant content inline or in session_part. A migrated database can contain both schemas.
  *
  * Connections are opened per call and closed: opencode may replace the file on upgrade, and WAL
  * mode lets a reader coexist with opencode writing. The database is never opened with
@@ -41,6 +36,7 @@ class OpenCodeDatabase(private val file: Path) {
         val title: String,
         val timeCreated: Long,
         val timeUpdated: Long,
+        val v2Activity: ActivityState?,
     )
 
     /** Real prompts of a session: how many, and the first one reduced to a title line. */
@@ -61,15 +57,34 @@ class OpenCodeDatabase(private val file: Path) {
         // reliably surface ServiceLoader-registered drivers.
         val connection = JDBC.createConnection("jdbc:sqlite:$file", config.toProperties())
             ?: throw SQLException("Not a SQLite JDBC URL for $file")
-        return connection.use(block)
+        return connection.use {
+            // Keep schema detection and row reads in one WAL snapshot.
+            it.autoCommit = false
+            block(it)
+        }
     }
 
     /** Top-level sessions (children with a `parent_id` are subagents, hidden like Claude sidechains). */
     fun sessions(conn: Connection, includeArchived: Boolean): List<SessionRow> {
-        val sql = "SELECT id, directory, title, time_created, time_updated FROM session WHERE parent_id IS NULL" +
-            (if (includeArchived) "" else " AND time_archived IS NULL")
+        val hasV2 = hasTable(conn, "session_v2")
+        val conditions = "parent_id IS NULL" + if (includeArchived) "" else " AND time_archived IS NULL"
+        val columns = "id, directory, title, time_created, time_updated"
+        val queries = buildList {
+            if (!hasV2 || hasTable(conn, "session")) {
+                val legacyOnly = if (hasV2) " AND NOT EXISTS (SELECT 1 FROM session_v2 WHERE id = session.id)" else ""
+                add("SELECT $columns, 1, NULL, NULL, NULL, NULL FROM session WHERE $conditions$legacyOnly")
+            }
+            if (hasV2) {
+                val busy = conn.createStatement().use { st ->
+                    st.executeQuery("SELECT 1 FROM pragma_table_info('session_v2') WHERE name = 'time_busy'").use {
+                        if (it.next()) "time_busy" else "NULL"
+                    }
+                }
+                add("SELECT $columns, 2, time_suspended, $busy, time_idle, idle_outcome FROM session_v2 WHERE $conditions")
+            }
+        }
         conn.createStatement().use { st ->
-            st.executeQuery(sql).use { rs ->
+            st.executeQuery(queries.joinToString(" UNION ALL ")).use { rs ->
                 val rows = ArrayList<SessionRow>()
                 while (rs.next()) {
                     rows += SessionRow(
@@ -78,6 +93,7 @@ class OpenCodeDatabase(private val file: Path) {
                         title = rs.getString(3) ?: "",
                         timeCreated = rs.getLong(4),
                         timeUpdated = rs.getLong(5),
+                        v2Activity = if (rs.getInt(6) == 2) v2Activity(rs) else null,
                     )
                 }
                 return rows
@@ -85,9 +101,74 @@ class OpenCodeDatabase(private val file: Path) {
         }
     }
 
+    private fun v2Activity(rs: ResultSet): ActivityState {
+        val claim = rs.getLong(7).takeUnless { rs.wasNull() }
+        val busy = rs.getLong(8).takeUnless { rs.wasNull() }
+        val idle = rs.getLong(9).takeUnless { rs.wasNull() }
+        val started = listOfNotNull(claim, busy).maxOrNull()
+        return when {
+            started != null && (idle == null || started > idle) ->
+                ActivityState(Activity.WORKING, Instant.ofEpochMilli(started))
+            idle != null -> ActivityState(
+                if (rs.getString(10) == "interrupted") Activity.INTERRUPTED else Activity.WAITING,
+                Instant.ofEpochMilli(idle),
+            )
+            else -> ActivityState.UNKNOWN
+        }
+    }
+
+    private fun hasTable(conn: Connection, name: String): Boolean =
+        conn.prepareStatement("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").use { st ->
+            st.setString(1, name)
+            st.executeQuery().use { it.next() }
+        }
+
+    private fun usesV2(conn: Connection, sessionId: String): Boolean =
+        hasTable(conn, "session_v2") &&
+            (!hasTable(conn, "session") ||
+                conn.prepareStatement("SELECT 1 FROM session_v2 WHERE id = ?").use { st ->
+                    st.setString(1, sessionId)
+                    st.executeQuery().use { it.next() }
+                })
+
+    /**
+     * Present both V2 storage forms as ordered parts. Split assistant parts precede any inline
+     * content appended by older builds. Only user and assistant messages enter this view.
+     */
+    private fun v2Parts(conn: Connection): String {
+        val split = if (hasTable(conn, "session_part")) """
+            UNION ALL
+            SELECT m.id, m.type, m.time_created, m.seq, 0, p.ordinal, p.data
+            FROM messages m JOIN session_part p ON p.message_id = m.id AND p.session_id = m.session_id
+            WHERE m.type = 'assistant' AND json_valid(p.data)
+        """.trimIndent() else ""
+        return """
+            WITH messages AS (
+                SELECT id, session_id, type, seq, time_created, CASE WHEN json_valid(data) THEN data END AS data
+                FROM session_message WHERE session_id = ? AND type IN ('user', 'assistant')
+            ),
+            parts(message_id, role, time_created, seq, section, ordinal, data) AS (
+                SELECT id, type, time_created, seq, 0, 0,
+                       json_object('type', 'text', 'text', json_extract(data, '$.text'))
+                FROM messages WHERE type = 'user' AND json_type(data, '$.text') = 'text'
+                $split
+                UNION ALL
+                SELECT m.id, m.type, m.time_created, m.seq, 1, item.key, item.value
+                FROM messages m JOIN json_each(m.data, '$.content') item
+                WHERE m.type = 'assistant' AND json_type(m.data, '$.content') = 'array' AND item.type = 'object'
+            )
+        """.trimIndent()
+    }
+
     /** User messages with at least one non-blank text part, in order; the first one becomes the prompt title. */
-    fun promptStats(conn: Connection, sessionId: String): PromptStats {
-        val sql = """
+    fun promptStats(conn: Connection, sessionId: String, v2: Boolean = usesV2(conn, sessionId)): PromptStats {
+        val sql = if (v2) """
+            SELECT id, type, time_created, json_extract(data, '$.text')
+            FROM session_message
+            WHERE session_id = ? AND type = 'user'
+              AND CASE WHEN json_valid(data) THEN json_type(data, '$.text') END = 'text'
+            ORDER BY seq
+        """.trimIndent() else """
             SELECT m.id, json_extract(m.data, '$.role'), m.time_created, json_extract(p.data, '$.text')
             FROM message m JOIN part p ON p.message_id = m.id
             WHERE m.session_id = ?
@@ -148,7 +229,12 @@ class OpenCodeDatabase(private val file: Path) {
         conversationMessages(conn, sessionId, TranscriptTextExtractor.MAX_CHARS_PER_TRANSCRIPT).map { it.text }
 
     fun conversationMessages(conn: Connection, sessionId: String, maxChars: Int = Int.MAX_VALUE): List<ConversationMessage> {
-        val sql = """
+        val sql = if (usesV2(conn, sessionId)) """
+            ${v2Parts(conn)}
+            SELECT message_id, role, time_created, json_extract(data, '$.text')
+            FROM parts WHERE $V2_TEXT
+            ORDER BY seq, section, ordinal
+        """.trimIndent() else """
             SELECT m.id, json_extract(m.data, '$.role'), m.time_created, json_extract(p.data, '$.text')
             FROM message m JOIN part p ON p.message_id = m.id
             WHERE m.session_id = ?
@@ -165,7 +251,12 @@ class OpenCodeDatabase(private val file: Path) {
     /** Raw parts are bounded before JDBC materializes them. Malformed rows are skipped individually. */
     fun conversationEntries(conn: Connection, sessionId: String): List<ConversationEntry> {
         val out = ConversationLimits.Collector()
-        val sql = """
+        val sql = if (usesV2(conn, sessionId)) """
+            ${v2Parts(conn)}
+            SELECT message_id, role, time_created, message_id || ':' || section || ':' || ordinal, length(data),
+                   CASE WHEN length(data) <= ${ConversationLimits.RECORD_CHARS} THEN data END
+            FROM parts ORDER BY seq, section, ordinal
+        """.trimIndent() else """
             SELECT m.id, CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END,
                    m.time_created, p.id, length(p.data),
                    CASE WHEN length(p.data) <= ${ConversationLimits.RECORD_CHARS} THEN p.data END
@@ -194,7 +285,12 @@ class OpenCodeDatabase(private val file: Path) {
 
     /** Newest assistant first, with complete text parts and bounded JDBC allocation. */
     fun lastAssistantMessage(conn: Connection, sessionId: String): CopyContent {
-        val sql = """
+        val sql = if (usesV2(conn, sessionId)) """
+            ${v2Parts(conn)}
+            SELECT message_id, length(data), CASE WHEN length(data) <= 8388608 THEN data END
+            FROM parts WHERE role = 'assistant' AND $V2_TEXT
+            ORDER BY seq DESC, section, ordinal
+        """.trimIndent() else """
             SELECT m.id, length(p.data),
                    CASE WHEN length(p.data) <= 8388608 THEN p.data END
             FROM message m JOIN part p ON p.message_id = m.id AND p.session_id = m.session_id
@@ -231,7 +327,18 @@ class OpenCodeDatabase(private val file: Path) {
     /** The last [count] messages that have text, oldest first. */
     fun lastMessages(conn: Connection, sessionId: String, count: Int): List<ConversationMessage> {
         if (count <= 0) return emptyList()
-        val sql = """
+        val sql = if (usesV2(conn, sessionId)) """
+            ${v2Parts(conn)}, text_parts AS (
+                SELECT message_id, role, time_created, seq, section, ordinal, json_extract(data, '$.text') AS text
+                FROM parts WHERE $V2_TEXT
+            ), recent AS (
+                SELECT DISTINCT seq FROM text_parts WHERE trim(text, $WHITESPACE) <> ''
+                ORDER BY seq DESC LIMIT ?
+            )
+            SELECT message_id, role, time_created, text
+            FROM text_parts JOIN recent USING (seq)
+            ORDER BY seq, section, ordinal
+        """.trimIndent() else """
             WITH recent AS (
                 SELECT m.id AS id, m.time_created AS time_created, json_extract(m.data, '$.role') AS role
                 FROM message m
@@ -308,6 +415,8 @@ class OpenCodeDatabase(private val file: Path) {
     companion object {
         /** How long a reader waits for opencode to finish a write before the query fails. */
         private const val BUSY_TIMEOUT_MS = 2_000
+        private const val V2_TEXT =
+            "CASE WHEN json_valid(data) THEN json_extract(data, '$.type') = 'text' AND json_type(data, '$.text') = 'text' END"
 
         /**
          * Characters SQLite's `trim(X, Y)` should strip, since one-argument `trim` removes spaces

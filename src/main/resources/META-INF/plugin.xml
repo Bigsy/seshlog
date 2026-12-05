@@ -51,6 +51,10 @@
     </dependencies>
 
     <change-notes><![CDATA[
+    <b>Unreleased</b>
+    <ul>
+        <li>Show OpenCode 2.x sessions, conversation history, and activity, including sessions migrated from OpenCode 1.x.</li>
+    </ul>
     <b>0.8.10</b>
     <ul>
         <li>Only agents running in IntelliJ terminal tabs are tracked. Claude Code sessions in other terminal apps no longer get running, working, waiting or unread badges, attention counts or waiting notifications.</li>

@@ -38,6 +38,8 @@ data class Session(
     val continuationId: String? = null,
     /** Worker observation of the reported directory, including cold-start missing locations. */
     val recordedDirectoryAvailable: Boolean? = null,
+    /** Provider storage format when it can change independently of the session timestamp. */
+    val storageFormatVersion: Int? = null,
 ) {
     /** Branch worth showing: not empty and not a detached `HEAD`. */
     val displayBranch: String?

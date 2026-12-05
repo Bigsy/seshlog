@@ -51,7 +51,7 @@
     </dependencies>
 
     <change-notes><![CDATA[
-    <b>Unreleased</b>
+    <b>0.8.11</b>
     <ul>
         <li>Show OpenCode 2.x sessions, conversation history, and activity, including sessions migrated from OpenCode 1.x.</li>
     </ul>

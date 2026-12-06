@@ -51,7 +51,7 @@
     </dependencies>
 
     <change-notes><![CDATA[
-    <b>Unreleased</b>
+    <b>0.8.12</b>
     <ul>
         <li>Hide the selected session from the toolbar while keeping its conversation. Bring it back with Undo or Filters → Show hidden.</li>
     </ul>

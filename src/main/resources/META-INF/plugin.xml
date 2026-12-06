@@ -51,6 +51,10 @@
     </dependencies>
 
     <change-notes><![CDATA[
+    <b>Unreleased</b>
+    <ul>
+        <li>Hide the selected session from the toolbar while keeping its conversation. Bring it back with Undo or Filters → Show hidden.</li>
+    </ul>
     <b>0.8.11</b>
     <ul>
         <li>Show OpenCode 2.x sessions, conversation history, and activity, including sessions migrated from OpenCode 1.x.</li>
@@ -177,7 +181,8 @@
             <action id="Seshlog.InspectChangedFiles" class="com.hedworth.seshlog.ui.InspectChangedFilesAction" text="Files Changed…"/>
             <action id="Seshlog.Pin" class="com.hedworth.seshlog.ui.actions.PinSessionAction" text="Pin / Unpin"/>
             <action id="Seshlog.Rename" class="com.hedworth.seshlog.ui.actions.RenameSessionAction" text="Rename Locally…"/>
-            <action id="Seshlog.Hide" class="com.hedworth.seshlog.ui.actions.HideSessionAction" text="Hide / Unhide"/>
+            <action id="Seshlog.Hide" class="com.hedworth.seshlog.ui.actions.HideSessionAction"
+                    text="Hide Session" description="Hide the selected session from Seshlog" icon="AllIcons.General.Remove"/>
             <separator/>
             <action id="Seshlog.CopyLatestPlan" class="com.hedworth.seshlog.ui.actions.CopyLatestPlanAction"
                     text="Seshlog: Copy Latest Plan"/>

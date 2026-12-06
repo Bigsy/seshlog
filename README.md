@@ -46,7 +46,7 @@ and [tracking details](docs/codex-tracking.md).
   Only agents running in IntelliJ terminal tabs are tracked; sessions in other terminal apps stay in the list without badges.
   Use **Next Session Needing Attention** to jump to the next unread reply.
 - **Keep the list useful.** Filter by agent, project or date. Pin sessions, give them local names,
-  or hide ones you're finished with.
+  or use **Hide Session** in the toolbar. Bring sessions back with **Undo** or **Filters → Show hidden**.
 - **Read before resuming.** Preview messages or open the full conversation. Right-click to inspect
   recorded file changes or copy the latest assistant reply.
 

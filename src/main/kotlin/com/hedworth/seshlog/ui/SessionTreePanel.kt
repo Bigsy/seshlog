@@ -407,6 +407,7 @@ class SessionTreePanel(private val project: Project, parentDisposable: Disposabl
         val group = DefaultActionGroup().apply {
             add(ActionManager.getInstance().getAction("Seshlog.Refresh"))
             add(ActionManager.getInstance().getAction("Seshlog.NewSession"))
+            add(ActionManager.getInstance().getAction("Seshlog.Hide"))
             add(ActionManager.getInstance().getAction("Seshlog.NextAttention"))
             add(ActionManager.getInstance().getAction("Seshlog.AttentionInbox"))
             add(ToggleAllProjectsAction())
